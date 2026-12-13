@@ -61,12 +61,17 @@
 
 #define CYCLE_GRID 20000
 
-#define GRID_THRESHOLD 300
+#define ADC_VREF_V       3.3f
+#define ADC_MAX_CODE     4095.0f
+#define GRID_RTD         800000.0f
+#define GRID_KAMP        2468.0f
+#define VOLTS_PER_COUNT  ((ADC_VREF_V / ADC_MAX_CODE) * (GRID_RTD / GRID_KAMP))
+#define ZC_THRESHOLD_V   6.0f
 #define RANGE_GRID_L 19000        // 5%
 #define RANGE_GRID_H 21000
 
 #define TIME_DET_PHASE 100   // 2s
-#define LOSS_GRID_TIMEOUT 2500   //   100ms/0.1ms = 1000
+#define LOSS_GRID_TIMEOUT 1000   //   100ms/0.1ms = 1000
 #define TIME_SEND_CYCLE   1500000   // 2s
 
 
@@ -102,7 +107,7 @@ typedef enum
 {
   WAIT_NEG = 1,
   WAIT_ZC_UP = 2,
-  WAIT_POS = 3,
+  WAIT_POS_CONFIRM = 3,
   LOSS_GRID = 4,
 }MODE_DETECT_e;
 
@@ -111,9 +116,13 @@ typedef struct {
   MA_Filter_t filter;         // Trỏ tới bộ lọc tương ứng
   uint16_t zero_val;     // Giá trị ZERO_PX
   volatile bool phase_detected;
-  volatile uint16_t p_cur;
-  volatile uint16_t p_prev;
+  volatile bool zc_valid;
+  bool has_previous;
+  uint32_t prev_crossing;
+  volatile float p_cur;
+  volatile float p_prev;
   volatile uint16_t cnt_detect;
+  volatile uint32_t pending_zc;
   volatile uint32_t last_zc;
   volatile uint32_t now_zc;
   volatile uint32_t interval_zc;
@@ -183,7 +192,7 @@ volatile bool flag_send_lora = false;
 // Phase variables	
 Phase_Data_t phaseA, phaseB, phaseC;
 
-volatile uint16_t delta_pAB = 0, delta_pAC = 0;
+volatile uint8_t offsetB_100us, offsetC_100us;
 		
 // ADC measurement variables
 volatile uint16_t adc_raw[3];
@@ -233,7 +242,7 @@ void OFF_LED_STATUS(void);
 void ON_LED_STATUS_1(void);
 void ON_LED_STATUS_2(void);
 void MA_Init(MA_Filter_t *f, uint16_t init_value);
-uint16_t MA_Update(MA_Filter_t *f, uint16_t sample);
+uint32_t MA_UpdateSum(MA_Filter_t *f, uint16_t sample);
 
 uint32_t GetTimeUs(){
   uint32_t ovf1, ovf2;
@@ -251,13 +260,17 @@ uint32_t GetTimeUs(){
 void Phase_init(Phase_Data_t* p_data, volatile  uint16_t* adc_raw_ptr, uint16_t zero_val){
     p_data->adc_raw_ptr = adc_raw_ptr;
     p_data->zero_val = zero_val;
-    p_data->p_cur = 0;
-    p_data->p_prev = 0;
+    p_data->p_cur = 0.0f;
+    p_data->p_prev = 0.0f;
     p_data->cnt_detect = 0;
+    p_data->pending_zc = 0U;
     p_data->last_zc = 0;
     p_data->now_zc = 0;
     p_data->interval_zc = 0;
     p_data->phase_detected = false;
+    p_data->zc_valid = false;
+    p_data->has_previous = false;
+    p_data->prev_crossing = 0U;
     p_data->has_new_edge = false;
     MA_Init(&p_data->filter, zero_val);
 
@@ -267,77 +280,104 @@ void Phase_init(Phase_Data_t* p_data, volatile  uint16_t* adc_raw_ptr, uint16_t 
 
 static inline void Process_Phase_ZC(Phase_Data_t *phase, uint32_t now_time)
 {
-    phase->p_cur = MA_Update(&phase->filter, *(phase->adc_raw_ptr));
+    /* Subtract the ADC offset before scaling the five-sample mean.
+       Keep the full sum to preserve fractional counts near zero. */
+    int32_t sum = (int32_t)MA_UpdateSum(&phase->filter, *phase->adc_raw_ptr);
+    int32_t centered = sum - (int32_t)phase->zero_val * MA_SIZE_PHASE_ZC;
+    phase->p_cur = (float)centered * (VOLTS_PER_COUNT / MA_SIZE_PHASE_ZC);
 
-    if(phase->phase_detected){
-      if(++phase->cnt_det_loss_grid >= LOSS_GRID_TIMEOUT) {
+    if (phase->has_previous || phase->mode_det != WAIT_NEG)
+    {
+      if (++phase->cnt_det_loss_grid >= LOSS_GRID_TIMEOUT)
         phase->mode_det = LOSS_GRID;
-        phase->cnt_det_loss_grid = 0;
-      }
     }
+    else
+      phase->cnt_det_loss_grid = 0;
 
     switch(phase->mode_det)
     {
       case WAIT_NEG:
-        if (phase->p_cur < phase->zero_val - GRID_THRESHOLD)
-        {
-          if(phase->phase_detected == true){
-            phase->mode_det = WAIT_ZC_UP;
-          }else{
-            phase->mode_det = WAIT_POS;
-          }
-        }
+        if (phase->p_cur < -ZC_THRESHOLD_V)
+          phase->mode_det = WAIT_ZC_UP;
         break;
-      case WAIT_POS:
-        if (phase->p_cur > phase->zero_val + GRID_THRESHOLD)
-        {
-          if(++phase->cnt_detect == TIME_DET_PHASE){
-            phase->phase_detected = true;
-						mode_buzzer = BUZZER_SET_TRIGGER_PIP;   // only on MASTER
-          }
-          phase->mode_det = WAIT_NEG;
-        }
-        break;
-      case WAIT_ZC_UP: 
-			{
-        uint32_t itv_lZC = now_time - phase->last_zc;
 
-        /* Rising Zero-Cross */
-        if (phase->p_prev <= phase->zero_val && phase->p_cur>phase->zero_val)
+      case WAIT_ZC_UP:
+        if (phase->p_prev <= 0.0f && phase->p_cur > 0.0f)
         {
-            /* First edge after startup or loss-grid */
-            if (phase->last_zc == 0U)
-            {
-                phase->last_zc = now_time;
-            }
-            else
-            {
-                while(itv_lZC > RANGE_GRID_H){
-                  itv_lZC -= CYCLE_GRID;
-                }
-                if ((itv_lZC >= RANGE_GRID_L) && (itv_lZC <= RANGE_GRID_H))
-                {
-                  phase->now_zc       = now_time;
-                  phase->interval_zc  = itv_lZC;
-                    
-                  phase->has_new_edge = true;
-                  phase->last_zc = now_time;
-                  phase->cnt_det_loss_grid = 0;
-                }			
-            }
-            phase->mode_det = WAIT_NEG;
+          phase->pending_zc = now_time;
+          phase->mode_det = WAIT_POS_CONFIRM;
         }
-        phase->p_prev = phase->p_cur;
         break;
-			}
+
+      case WAIT_POS_CONFIRM:
+        if (phase->p_cur <= 0.0f)
+        {
+          /* Cancel a false crossing; wait for the next rising edge. */
+          phase->pending_zc = 0U;
+          phase->mode_det = WAIT_ZC_UP;
+        }
+        break;
+
       case LOSS_GRID:
-        phase->phase_detected = false;
-        phase->cnt_detect  = 0;
-        phase->last_zc     = 0;
-        phase->now_zc = 0;
-        phase->mode_det = WAIT_NEG;
-        break;
-    }   
+        Phase_init(phase, phase->adc_raw_ptr, phase->zero_val);
+        return;
+    }
+    phase->p_prev = phase->p_cur;
+
+    /* A single sample may cross both zero and the positive threshold. */
+    if (phase->mode_det != WAIT_POS_CONFIRM || phase->p_cur < ZC_THRESHOLD_V)
+      return;
+
+    uint32_t zc = phase->pending_zc;
+    phase->pending_zc = 0U;
+    phase->mode_det = WAIT_NEG;
+
+    /* Keep the previous crossing separate from the last valid timestamp. */
+    uint32_t interval = zc - phase->prev_crossing;
+    bool had_previous = phase->has_previous;
+    phase->prev_crossing = zc;
+    phase->has_previous = true;
+
+    if (!had_previous || interval < RANGE_GRID_L || interval > RANGE_GRID_H)
+    {
+      phase->cnt_detect = 0;
+      phase->zc_valid = false;
+      phase->has_new_edge = false;
+      return;
+    }
+
+    phase->cnt_det_loss_grid = 0;
+    phase->interval_zc = interval;
+    phase->last_zc = zc;
+    phase->now_zc = zc;
+    phase->zc_valid = true;
+
+    if (!phase->phase_detected && ++phase->cnt_detect == TIME_DET_PHASE)
+    {
+      phase->phase_detected = true;
+      mode_buzzer = BUZZER_SET_TRIGGER_PIP;
+    }
+    phase->has_new_edge = phase->phase_detected && phase->zc_valid;
+}
+
+/* Forward offset (phase_zc - t0) mod T, for nearby 32-bit timestamps. */
+static inline uint16_t PhaseOffsetUs(uint32_t t0, uint32_t phase_zc)
+{
+    uint32_t age = t0 - phase_zc;
+    /* A later crossing may already be confirmed while A waits for +6 V. */
+    if (age > INT32_MAX)
+        return (uint16_t)((phase_zc - t0) % CYCLE_GRID);
+
+    uint32_t remainder = age % CYCLE_GRID;
+    return (uint16_t)(remainder == 0U ? 0U : CYCLE_GRID - remainder);
+}
+
+/* Valid offsets occupy 0..199. Reserve 0xFF for a missing crossing. */
+static inline uint8_t EncodePhaseOffset(uint32_t t0, const Phase_Data_t *phase)
+{
+    if (!phase->phase_detected || !phase->zc_valid)
+        return 0xFFU;
+    return (uint8_t)(PhaseOffsetUs(t0, phase->last_zc) / 100U);
 }
 
 void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
@@ -365,15 +405,10 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
         if (flag_enable_zc) 
         {
           flag_enable_zc = false;
-          if (phaseA.phase_detected) 
+          if (phaseA.phase_detected && phaseA.zc_valid)
           {
-            delta_pAB = 1;
-            delta_pAC = 2;
-            if(phaseB.phase_detected && phaseC.phase_detected)
-            {
-              delta_pAB = phaseA.now_zc - phaseB.last_zc;
-              delta_pAC = phaseA.now_zc - phaseC.last_zc;
-            }
+            offsetB_100us = EncodePhaseOffset(phaseA.now_zc, &phaseB);
+            offsetC_100us = EncodePhaseOffset(phaseA.now_zc, &phaseC);
             flag_send_lora = true;
           }
         }
@@ -1109,8 +1144,8 @@ void Handle_LoRa_TX(void)
 
 	TX_Lora_buff[0] = (vInfor_cache.id >> 8) & 0xFF;
 	TX_Lora_buff[1] = (vInfor_cache.id) & 0xFF;
-	TX_Lora_buff[2] = (delta_pAB%CYCLE_GRID)/100;
-	TX_Lora_buff[3] = (delta_pAC%CYCLE_GRID)/100;
+	TX_Lora_buff[2] = offsetB_100us;
+	TX_Lora_buff[3] = offsetC_100us;
 	TX_Lora_buff[4] = TX_Lora_buff[0] + TX_Lora_buff[1] + TX_Lora_buff[2] + TX_Lora_buff[3];
 								
   HAL_GPIO_WritePin(GEN_TRIGGER_GPIO_Port, GEN_TRIGGER_Pin, GPIO_PIN_SET);
@@ -1137,7 +1172,7 @@ void MA_Init(MA_Filter_t *f, uint16_t init_value)
     }
 }
 
-uint16_t MA_Update(MA_Filter_t *f, uint16_t sample)
+uint32_t MA_UpdateSum(MA_Filter_t *f, uint16_t sample)
 {
     f->sum -= f->buf[f->index];
     f->buf[f->index] = sample;
@@ -1145,7 +1180,7 @@ uint16_t MA_Update(MA_Filter_t *f, uint16_t sample)
     f->index++;
     if(f->index >= MA_SIZE_PHASE_ZC)
         f->index = 0;
-    return f->sum / MA_SIZE_PHASE_ZC;
+    return f->sum;
 }
 
 /* USER CODE END 4 */
