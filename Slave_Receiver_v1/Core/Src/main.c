@@ -47,7 +47,6 @@
 
 #define ON_LED_DEBUG( )	HAL_GPIO_WritePin(LED_DEBUG_ON_BOARD_GPIO_Port, LED_DEBUG_ON_BOARD_Pin, GPIO_PIN_SET)
 #define OFF_LED_DEBUG( )	HAL_GPIO_WritePin(LED_DEBUG_ON_BOARD_GPIO_Port, LED_DEBUG_ON_BOARD_Pin, GPIO_PIN_RESET)
-#define TOGGLE_LED_DEBUG( )	HAL_GPIO_TogglePin(LED_DEBUG_ON_BOARD_GPIO_Port, LED_DEBUG_ON_BOARD_Pin)
 
 #define ON_LED_PA( )	HAL_GPIO_WritePin(LED_PA_GPIO_Port, LED_PA_Pin, GPIO_PIN_SET);
 #define OFF_LED_PA( )	HAL_GPIO_WritePin(LED_PA_GPIO_Port, LED_PA_Pin, GPIO_PIN_RESET);
@@ -65,15 +64,16 @@
 #define MA_SIZE_MAX     100
 #define MA_SIZE_PHASE_ZC  5
 #define MA_SIZE_BAT       8
+#define MA_SIZE_GRID_CYCLE 50U
 
 #define MAX_SIZE_LORA 12
 
 // #define ZERO_PS 1978
 
-#define CYCLE_GRID 20000
 /* Example only: calibrate from master A crossing to validated rx_time. */
-#define DELAY_REFERENCE_US 922930UL
+#define CYCLE_GRID 20000U  /* Nominal period for the fixed acceptance limit. */
 #define MAX_PHASE_ERROR_US (CYCLE_GRID / 6U)
+#define DELAY_REFERENCE_US 921600UL  // 922930UL
 
 #define ADC_VREF_V       3.3f
 #define ADC_MAX_CODE     4095.0f
@@ -200,8 +200,7 @@ uint8_t flag_setID = 0;
 uint16_t newIDset = 0;
 
 uint32_t tick_slave = 0;
-uint32_t cnt_timetick = 0;
-uint32_t cycle_timetick = 20000;
+static volatile uint8_t rx_trigger_ticks;  /* TIM1 ticks of 50 us */
 volatile uint32_t last_phase_active = 0;
 
 volatile uint32_t ovf_tim3 = 0;
@@ -230,6 +229,12 @@ volatile bool flag_Lora_Rx = false;
 SLAVE_STATUS_e slave_status = NORMAL;
 
 // Phase variables	
+static MA_Filter_t grid_cycle_filter;
+volatile uint16_t grid_cycle_count;
+volatile float grid_cycle_us;
+volatile float grid_frequency_hz;
+volatile bool grid_cycle_valid;
+
 Phase_Data_t phaseS;
 static volatile uint32_t load_loss_count;
 
@@ -250,9 +255,9 @@ uint32_t stt = 0;
 
 // Other variables
 
-uint32_t tx_time = 0, rx_time = 0;
+uint32_t rx_time = 0;
 uint32_t deltaT_mod = 0, deltaT_div = 0;
-uint32_t latency = 0;
+volatile uint32_t match_period_us;  /* Last period used for phase matching. */
 
 
 					
@@ -296,6 +301,28 @@ uint32_t GetTimeUs(){
   return (ovf1 << 16) + cnt;
 }
 
+static void ResetGridCycle(void)
+{
+    grid_cycle_valid = false;
+    grid_cycle_count = 0U;
+    grid_cycle_us = 0.0f;
+    grid_frequency_hz = 0.0f;
+    MA_Init(&grid_cycle_filter, 0U, MA_SIZE_GRID_CYCLE);
+}
+
+/* Diagnostic only. During warm-up, average only actual valid periods. */
+static void UpdateGridCycle(uint32_t interval_us)
+{
+    uint32_t sum = MA_UpdateSum(&grid_cycle_filter, (uint16_t)interval_us);
+    if (grid_cycle_count < MA_SIZE_GRID_CYCLE)
+        ++grid_cycle_count;
+
+    float period_us = (float)sum / (float)grid_cycle_count;
+    grid_cycle_us = period_us;
+    grid_frequency_hz = 1000000.0f / period_us;
+    grid_cycle_valid = (grid_cycle_count == MA_SIZE_GRID_CYCLE);
+}
+
 void Phase_init(Phase_Data_t* p_data, volatile  uint16_t* adc_raw_ptr, uint16_t zero_val){
     p_data->adc_raw_ptr = adc_raw_ptr;
     p_data->zero_val = zero_val;
@@ -306,6 +333,7 @@ void Phase_init(Phase_Data_t* p_data, volatile  uint16_t* adc_raw_ptr, uint16_t 
     p_data->last_zc = 0;
     p_data->now_zc = 0;
     p_data->interval_zc = 0;
+    ResetGridCycle();
     p_data->phase_detected = false;
     p_data->zc_valid = false;
     p_data->has_previous = false;
@@ -379,12 +407,14 @@ static inline void Process_Phase_ZC(Phase_Data_t *phase, uint32_t now_time)
     {
       phase->cnt_detect = 0;
       phase->zc_valid = false;
+      if (had_previous) ResetGridCycle();
       phase->has_new_edge = false;
       return;
     }
 
     phase->cnt_det_loss_grid = 0;
     phase->interval_zc = interval;
+    UpdateGridCycle(phase->interval_zc);
     phase->last_zc = zc;
     phase->now_zc = zc;
     phase->zc_valid = true;
@@ -399,7 +429,10 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
 {
   if (htim->Instance == TIM1)
   {
-    cnt_timetick++;
+    if (rx_trigger_ticks != 0U && --rx_trigger_ticks == 0U)
+    {
+      HAL_GPIO_WritePin(GEN_TRIGGER_GPIO_Port, GEN_TRIGGER_Pin, GPIO_PIN_RESET);
+    }
     cnt_handle_led++;
     cnt_handle_buzzer++;
     
@@ -436,12 +469,6 @@ void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin)
     num_RX_irq_LoRa++;
     flag_Lora_Rx = true;	 
   }
-#ifdef DEBUG
-  if(GPIO_Pin == GET_IRQ_Pin)
-  {
-    tx_time = GetTimeUs(); 
-  }
-#endif
 }
 
 void Battery_init(Battery_Data_t* pBat, volatile  uint16_t* adc_raw_ptr){
@@ -580,13 +607,7 @@ int main(void)
 		
 		tick_slave++;
 		
-#ifdef DEBUG
-		if(cnt_timetick >= cycle_timetick)
-    {
-      cnt_timetick = 0;
-			TOGGLE_LED_DEBUG();
-    }
-#endif
+
 
 		// Handle receive packet Lora
 		Handle_LoRa_RX();
@@ -990,7 +1011,7 @@ static void MX_GPIO_Init(void)
   HAL_GPIO_WritePin(LED_DEBUG_ON_BOARD_GPIO_Port, LED_DEBUG_ON_BOARD_Pin, GPIO_PIN_RESET);
 
   /*Configure GPIO pin Output Level */
-  HAL_GPIO_WritePin(GPIOA, NSS_Pin|MCU_BUZZER_Pin, GPIO_PIN_RESET);
+  HAL_GPIO_WritePin(GPIOA, NSS_Pin|GEN_TRIGGER_Pin|MCU_BUZZER_Pin, GPIO_PIN_RESET);
 
   /*Configure GPIO pin Output Level */
   HAL_GPIO_WritePin(GPIOB, RF_RESET_Pin|LED_PA_Pin|LED_PB_Pin|LED_PC_Pin
@@ -1003,8 +1024,8 @@ static void MX_GPIO_Init(void)
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
   HAL_GPIO_Init(LED_DEBUG_ON_BOARD_GPIO_Port, &GPIO_InitStruct);
 
-  /*Configure GPIO pins : NSS_Pin MCU_BUZZER_Pin */
-  GPIO_InitStruct.Pin = NSS_Pin|MCU_BUZZER_Pin;
+  /*Configure GPIO pins : NSS_Pin GEN_TRIGGER_Pin MCU_BUZZER_Pin */
+  GPIO_InitStruct.Pin = NSS_Pin|GEN_TRIGGER_Pin|MCU_BUZZER_Pin;
   GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
   GPIO_InitStruct.Pull = GPIO_NOPULL;
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
@@ -1029,12 +1050,6 @@ static void MX_GPIO_Init(void)
   GPIO_InitStruct.Pull = GPIO_PULLUP;
   HAL_GPIO_Init(SET_MODE_GPIO_Port, &GPIO_InitStruct);
 
-  /*Configure GPIO pin : GET_IRQ_Pin */
-  GPIO_InitStruct.Pin = GET_IRQ_Pin;
-  GPIO_InitStruct.Mode = GPIO_MODE_IT_RISING;
-  GPIO_InitStruct.Pull = GPIO_PULLDOWN;
-  HAL_GPIO_Init(GET_IRQ_GPIO_Port, &GPIO_InitStruct);
-
   /*Configure GPIO pins : LED_PA_Pin LED_PB_Pin LED_PC_Pin */
   GPIO_InitStruct.Pin = LED_PA_Pin|LED_PB_Pin|LED_PC_Pin;
   GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
@@ -1045,9 +1060,6 @@ static void MX_GPIO_Init(void)
   /* EXTI interrupt init*/
   HAL_NVIC_SetPriority(EXTI1_IRQn, 0, 0);
   HAL_NVIC_EnableIRQ(EXTI1_IRQn);
-
-  HAL_NVIC_SetPriority(EXTI9_5_IRQn, 2, 0);
-  HAL_NVIC_EnableIRQ(EXTI9_5_IRQn);
 
   /* USER CODE BEGIN MX_GPIO_Init_2 */
 
@@ -1194,7 +1206,7 @@ void Handle_Buzzer(void)
 
 typedef enum { LOAD_INVALID, LOAD_PENDING, LOAD_READY } LoadTimeStatus;
 
-static LoadTimeStatus GetLoadElapsed(uint32_t received, uint32_t *elapsed)
+static LoadTimeStatus GetLoadElapsed(uint32_t received, uint32_t *elapsed, uint32_t *period_us)
 {
     /* Snapshot the fields updated together by TIM1. */
     uint32_t mask = __get_PRIMASK();
@@ -1205,6 +1217,8 @@ static LoadTimeStatus GetLoadElapsed(uint32_t received, uint32_t *elapsed)
     uint32_t candidate = phaseS.pending_zc;
     uint32_t latest = phaseS.last_zc;
     uint32_t interval = phaseS.interval_zc;
+    bool cycle_ready = grid_cycle_valid;
+    float filtered_us = grid_cycle_us;
     __set_PRIMASK(mask);
 
     if (!detected)
@@ -1212,7 +1226,8 @@ static LoadTimeStatus GetLoadElapsed(uint32_t received, uint32_t *elapsed)
     /* Keep the original receive time while waiting for +6 V. */
     if (pending && received - candidate <= INT32_MAX)
         return LOAD_PENDING;
-    if (!valid)
+    if (!valid || !cycle_ready ||
+        !(filtered_us >= RANGE_GRID_L && filtered_us <= RANGE_GRID_H))
         return LOAD_INVALID;
 
     /* A TIM1 interrupt after reception may have advanced last_zc.
@@ -1224,6 +1239,7 @@ static LoadTimeStatus GetLoadElapsed(uint32_t received, uint32_t *elapsed)
     uint32_t age = received - load_zc;
     if (age >= LOSS_GRID_TIMEOUT * 100U)
         return LOAD_INVALID;
+    *period_us = (uint32_t)(filtered_us + 0.5f);
     *elapsed = age;
     return LOAD_READY;
 }
@@ -1231,28 +1247,32 @@ static LoadTimeStatus GetLoadElapsed(uint32_t received, uint32_t *elapsed)
 typedef enum { PHASE_NONE, PHASE_A, PHASE_B, PHASE_C } PhaseResult;
 
 /* e and all time offsets are in microseconds, within one grid period. */
-static PhaseResult MatchPhase(uint32_t e, uint8_t dB, uint8_t dC, uint32_t *error_us)
+uint32_t q[3];
+uint32_t diff[3];
+uint32_t error[3];
+
+static PhaseResult MatchPhase(uint32_t e, uint32_t period_us, uint8_t dB, uint8_t dC, uint32_t *error_us)
 {
     const uint8_t offsets[] = {0U, dB, dC};
     const PhaseResult labels[] = {PHASE_A, PHASE_B, PHASE_C};
-    const uint32_t r = DELAY_REFERENCE_US % CYCLE_GRID;
-    uint32_t best_error = CYCLE_GRID;
+    const uint32_t r = DELAY_REFERENCE_US % period_us;
+    uint32_t best_error = period_us;
     PhaseResult result = PHASE_NONE;
 
     for (unsigned i = 0; i < 3U; ++i)
     {
         if (offsets[i] == 0xFFU) continue;
-        uint32_t d = offsets[i] * 100U;
-        uint32_t q = (r + CYCLE_GRID - d) % CYCLE_GRID;
-        uint32_t diff = e >= q ? e - q : q - e;
-        uint32_t error = diff < CYCLE_GRID - diff ? diff : CYCLE_GRID - diff;
+        uint32_t d = (offsets[i] * 100U) % period_us;
+        q[i] = (r + period_us - d) % period_us;
+        diff[i] = e >= q[i] ? e - q[i] : q[i] - e;
+        error[i] = diff[i] < period_us - diff[i] ? diff[i] : period_us - diff[i];
 
-        if (error < best_error)
+        if (error[i] < best_error)
         {
-            best_error = error;
+            best_error = error[i];
             result = labels[i];
         }
-        else if (error == best_error)
+        else if (error[i] == best_error)
         {
             result = PHASE_NONE;
         }
@@ -1368,23 +1388,27 @@ void Handle_LoRa_RX(void)
         }
         mode_led = MODE_SET_FLASH_G;
         rx_time = GetTimeUs();
+        /* PA8 scope pulse for a validated reference, once per packet. */
+        if (rec_ok == 5U)
+        {
+            HAL_GPIO_WritePin(GEN_TRIGGER_GPIO_Port, GEN_TRIGGER_Pin, GPIO_PIN_SET);
+            rx_trigger_ticks = 20U;
+        }
         packet_loss_count = loss_count;
     }
 
-    uint32_t elapsed;
-    LoadTimeStatus status = GetLoadElapsed(rx_time, &elapsed);
+    uint32_t elapsed, period_us;
+    LoadTimeStatus status = GetLoadElapsed(rx_time, &elapsed, &period_us);
     waiting_for_zc = status == LOAD_PENDING && slave_status == NORMAL;
     if (waiting_for_zc) return;
     if (status == LOAD_READY && slave_status == NORMAL)
     {
-        deltaT_mod = elapsed % CYCLE_GRID;
-        deltaT_div = elapsed / CYCLE_GRID;
+        match_period_us = period_us;
+        deltaT_mod = elapsed % period_us;
+        deltaT_div = elapsed / period_us;
 
-#ifdef DEBUG
-        latency = rx_time - tx_time;
-#endif
         uint32_t error_us;
-        PhaseResult match = MatchPhase(deltaT_mod, RX_LoRa_buff[2], RX_LoRa_buff[3], &error_us);
+        PhaseResult match = MatchPhase(deltaT_mod, period_us, RX_LoRa_buff[2], RX_LoRa_buff[3], &error_us);
         if (contact_active && packet_loss_count == load_loss_count)
             AccumulatePhase(match, error_us);
     }
@@ -1471,6 +1495,7 @@ void Sleep_MCU_Handle(void)
   HAL_TIM_Base_Stop_IT(&htim3);
 
   /* Put outputs in their inactive state and disable their interrupts. */
+  HAL_GPIO_WritePin(GEN_TRIGGER_GPIO_Port, GEN_TRIGGER_Pin, GPIO_PIN_RESET);
   OFF_LED_DEBUG();
   OFF_LED_STATUS();
   OFF_LED_PA();OFF_LED_PB();OFF_LED_PC();

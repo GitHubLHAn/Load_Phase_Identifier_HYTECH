@@ -72,9 +72,8 @@ void Error_Handler(void);
 #define DIO0_EXTI_IRQn EXTI1_IRQn
 #define SET_MODE_Pin GPIO_PIN_15
 #define SET_MODE_GPIO_Port GPIOB
-#define GET_IRQ_Pin GPIO_PIN_8
-#define GET_IRQ_GPIO_Port GPIOA
-#define GET_IRQ_EXTI_IRQn EXTI9_5_IRQn
+#define GEN_TRIGGER_Pin GPIO_PIN_8
+#define GEN_TRIGGER_GPIO_Port GPIOA
 #define UART_TX_Spare_Pin GPIO_PIN_9
 #define UART_TX_Spare_GPIO_Port GPIOA
 #define UART_RX_Spare_Pin GPIO_PIN_10

@@ -1,0 +1,50 @@
+# Checklist kiểm thử Slave HT-LPI01
+
+Ngày đo __________  ID Master/Slave __________  Người kiểm tra __________
+
+Ghi Đạt hoặc Không đạt vào cột Kết quả. Thử từng pha ở lượt đo mới để điểm cũ không ảnh hưởng.
+
+## 1. Khởi động và đo điện áp
+
+| Mã | Tiêu chí kiểm tra | Số đo thực tế / Ghi chú | Kết quả |
+|---|---|---|---|
+| 01 | Khởi động bình thường, LED và còi hoạt động, config_lora = 0x00C8 | | |
+| 02 | Không có tải đo, phaseS.p_cur quanh 0 V, không nhận nhầm pha | | |
+| 03 | Tín hiệu sin 220 V RMS có hai bán kỳ, đỉnh khoảng ±311 V | | |
+| 04 | Xuống dưới −6 V, ghi mốc khi vượt 0 V, xác nhận ở +6 V | | |
+| 05 | 50 Hz, interval_zc ≈ 20.000 µs, phase_detected bật sau 50 chu kỳ hợp lệ | | |
+
+## 2. Nhận LoRa và xác định pha
+
+| Mã | Điều kiện thử | Kết quả mong đợi | Thực tế / Ghi chú | Kết quả |
+|---|---|---|---|---|
+| 06 | ID trùng, thử ID 0x1234 | Nhận đúng bản tin, LED trạng thái nháy xanh | | |
+| 07 | Sai ID, sai checksum hoặc dB/dC từ 200 đến 254 | Bỏ từng bản tin lỗi, điểm không đổi | | |
+| 08 | Nhận lúc vừa vượt 0 V, chưa đạt +6 V | Chờ xác nhận, giữ nguyên rx_time | | |
+| 09 | Đo D từ mốc A đến rx_time | Đối chiếu 922,93 ms, phần dư 2.930 µs ở 50 Hz | | |
+| 10 | Master ABC, lần lượt đo A, B, C | Đúng LED A, B, C và có tiếng còi | | |
+| 11 | Master ACB, lần lượt đo A, B, C theo nhãn Master | Đúng cả ba nhãn, không đảo B/C | | |
+| 12 | Master chỉ có A, đo A | dB = dC = 0xFF, LED A sáng, có còi | | |
+| 13 | Master chỉ có A, lần lượt đo B rồi C | Không bật LED pha, không báo còi | | |
+| 14 | Master thiếu B hoặc C | Nhận đúng pha có mốc, không báo pha thiếu | | |
+
+## 3. Tích điểm và chuyển tải
+
+| Mã | Điều kiện thử | Kết quả mong đợi | Thực tế / Ghi chú | Kết quả |
+|---|---|---|---|---|
+| 15 | Đo liên tục cùng pha | Pha khớp cộng 1–5 điểm, hai pha kia trừ 1, giới hạn 0–100 | | |
+| 16 | Hai pha bằng điểm cao nhất | Giữ LED kết quả trước | | |
+| 17 | Mất LoRa, tải vẫn có điện | Giữ LED và điểm | | |
+| 18 | Rút que đo ít nhất 100 ms | Điểm về 0, LED pha cuối vẫn sáng | | |
+| 19 | Tiếp xúc tải khác | Tắt LED cũ khi có chu kỳ hợp lệ, báo pha mới từ bản tin đủ điều kiện đầu tiên | | |
+| 20 | Chuyển nhanh A → B → C dưới 100 ms mỗi lần | Kiểm tra điểm cũ có bị giữ lại và gây báo sai không | | |
+
+## 4. Pin và tiết kiệm năng lượng
+
+| Mã | Tiêu chí kiểm tra | Số đo thực tế / Ghi chú | Kết quả |
+|---|---|---|---|
+| 21 | Pin dưới 9,6 V liên tục khoảng 10 giây, báo đỏ và ngừng nhận kết quả mới | | |
+| 22 | Cắm sạc, báo trạng thái sạc. Rút sạc khi pin đủ, đo pha lại được | | |
+| 23 | Không sạc, không có mốc tải hợp lệ 30 phút, còi kêu 3 giây rồi tắt LED và vào Standby | | |
+
+**Keil Watch** — phaseS, RX_LoRa_buff, rx_time, deltaT_mod, phase_scores, leading_phase, battery.vBat_filtered, slave_status.

@@ -1,0 +1,273 @@
+﻿# Checklist kiểm thử Master HT-LPI01
+
+**Tiến độ đã ghi nhận**
+
+KL: Đã test hết, chỉ còn phần 3 pha và lệch giữa 3 pha là chưa test
+
+Ghi Đạt hoặc Không đạt vào cột Kết quả sau khi đối chiếu số đo. Ô trống là chưa ghi kết luận.
+
+## 1. Kiểm tra khởi động hệ thống
+
+| Mã | Tiêu chí kiểm tra | Số đo thực tế / Ghi chú | Kết quả |
+|---|---|---|---|
+| 01.01 | Nạp firmware thành công. |  |  |
+| 01.02 | MCU khởi động bình thường, không bị reset liên tục. |  |  |
+| 01.03 | LED và Buzzer hoạt động đúng trình tự khởi động. |  |  |
+| 01.04 | Khởi tạo LoRa thành công. |  |  |
+| 01.05 | Đọc đúng ID và Offset từ Flash. |  |  |
+| 01.06 | Không bị treo trong Error_Handler(). |  |  |
+
+| Biến Watch | Giá trị kỳ vọng |
+|---|---|
+| config_lora | 0x00C8 |
+| vInfor_cache.id | Đúng ID đã cài đặt |
+| tick_master | Tăng liên tục |
+
+## 2. Kiểm tra ADC và Offset
+
+| Mã | Tiêu chí kiểm tra | Số đo thực tế / Ghi chú | Kết quả |
+|---|---|---|---|
+| 02.01 | ADC DMA cập nhật liên tục cả ba kênh. |  |  |
+| 02.02 | Đúng thứ tự kênh ADC tương ứng A, B, C. |  |  |
+| 02.03 | Offset của từng kênh được đọc đúng từ Flash. |  |  |
+| 02.04 | Khi không có tín hiệu đo, điện áp quy đổi dao động quanh 0 V. |  |  |
+| 02.05 | Khi có tín hiệu đo, điện áp quy đổi có cả bán kỳ âm và dương. |  |  |
+| 02.06 | Tín hiệu ADC không bị bão hòa ở 0 hoặc 4095. |  |  |
+
+| Biến Watch | Giá trị kỳ vọng |
+|---|---|
+| adc_raw[0] | ADC pha A |
+| adc_raw[1] | ADC pha B |
+| adc_raw[2] | ADC pha C |
+| phaseA.zero_val | Offset ADC pha A |
+| phaseB.zero_val | Offset ADC pha B |
+| phaseC.zero_val | Offset ADC pha C |
+| phaseA.p_cur | Điện áp tức thời pha A (V) |
+| phaseB.p_cur | Điện áp tức thời pha B (V) |
+| phaseC.p_cur | Điện áp tức thời pha C (V) |
+
+### Giá trị điện áp đỉnh tham khảo
+
+Giả sử tín hiệu hình sin và hệ số mạch đo chính xác.
+
+| Điện áp RMS | Đỉnh dương | Đỉnh âm |
+|---|---|---|
+| 220 V | +311,1 V | −311,1 V |
+| 230 V | +325,3 V | −325,3 V |
+| 240 V | +339,4 V | −339,4 V |
+
+Nên sử dụng Logic Analyzer của Keil nếu cấu hình debug hỗ trợ để quan sát dạng sóng p_cur.
+
+## 3. Kiểm tra Timer — A1
+
+| Mã | Tiêu chí kiểm tra | Số đo thực tế / Ghi chú | Kết quả |
+|---|---|---|---|
+| 03.01 | TIM1 ngắt mỗi 50 µs. |  |  |
+| 03.02 | Xử lý Zero Crossing mỗi 100 µs. |  |  |
+| 03.03 | TIM3 đếm với độ phân giải 1 µs. |  |  |
+| 03.04 | ovf_tim3 tăng khoảng 15,26 lần/giây. |  |  |
+| 03.05 | Timestamp không bị nhảy bất thường khi TIM3 tràn. |  |  |
+| 03.06 | Thời gian thực thi ngắt TIM1 không vượt quá 50 µs. |  |  |
+
+Đặc biệt lưu ý: STM32F103 không có FPU, cần kiểm chứng thời gian thực thi sau khi bổ sung tính toán float cho cả ba pha.
+
+## 4. Kiểm tra Zero Crossing — A2
+
+| Mã | Tiêu chí kiểm tra | Số đo thực tế / Ghi chú | Kết quả |
+|---|---|---|---|
+| 04.01 | Tín hiệu xuống dưới −6 V mới bắt đầu tìm mốc. |  |  |
+| 04.02 | Khi tín hiệu vượt 0 V chiều dương, lưu pending_zc. |  |  |
+| 04.03 | Khi tín hiệu đạt +6 V, xác nhận mốc hợp lệ. |  |  |
+| 04.04 | Timestamp được ghi theo thời điểm vượt 0 V. |  |  |
+| 04.05 | Hủy mốc tạm nếu tín hiệu quay về âm trước khi đạt +6 V. |  |  |
+| 04.06 | Không phát hiện nhầm Zero Crossing khi không có điện áp. |  |  |
+
+| Biến Watch | Nội dung theo dõi |
+|---|---|
+| phaseA.mode_det | Trạng thái phát hiện |
+| phaseA.p_prev | Điện áp mẫu trước |
+| phaseA.p_cur | Điện áp mẫu hiện tại |
+| phaseA.pending_zc | Timestamp tạm |
+| phaseA.last_zc | Timestamp hợp lệ gần nhất |
+| phaseA.interval_zc | Chu kỳ đo được |
+| phaseA.zc_valid | Mốc hợp lệ |
+
+Kiểm tra tương tự đối với pha B và C.
+
+## 5. Kiểm tra phát hiện có điện và mất điện — A3
+
+| Mã | Tiêu chí kiểm tra | Số đo thực tế / Ghi chú | Kết quả |
+|---|---|---|---|
+| 05.01 | Sau khoảng 2 giây có điện ổn định, phase_detected = true. |  |  |
+| 05.02 | cnt_detect đạt 100 chu kỳ hợp lệ. |  |  |
+| 05.03 | LED pha tương ứng sáng. |  |  |
+| 05.04 | Buzzer báo khi phát hiện có điện. |  |  |
+| 05.05 | Khi mất điện áp đo khoảng 100 ms, trạng thái pha được reset. |  |  |
+| 05.06 | Khi có điện trở lại, xác nhận lại từ đầu. |  |  |
+| 05.07 | Mất một pha không ảnh hưởng trạng thái hai pha còn lại. |  |  |
+
+### Kiểm tra chu kỳ điện lưới
+
+| Biến Watch | Giá trị lý tưởng tại 50 Hz |
+|---|---|
+| phaseA.interval_zc | 20.000 µs |
+| phaseB.interval_zc | 20.000 µs |
+| phaseC.interval_zc | 20.000 µs |
+
+Với nguồn 50 Hz ổn định, mình kỳ vọng giá trị chủ yếu dao động quanh 19.900–20.100 µs.
+
+Khoảng chấp nhận hiện tại trong firmware là 19.000–21.000 µs.
+
+## 6. Kiểm tra độ lệch pha — A4
+Đây là hạng mục quan trọng nhất của Master.
+
+| Mã | Tiêu chí kiểm tra | Số đo thực tế / Ghi chú | Kết quả |
+|---|---|---|---|
+| 06.01 | Độ lệch dB, dC đúng chiều theo sáng chế. |  | Chưa test |
+| 06.02 | Độ lệch ổn định qua nhiều lần phát. |  | Chưa test |
+| 06.03 | Khi đảo thứ tự B/C, hai giá trị độ lệch cũng đảo tương ứng. |  | Chưa test |
+| 06.04 | Không xuất hiện giá trị bất thường khi TIM3 tràn. |  | Chưa test |
+
+| Thứ tự pha | offsetB_100us | offsetC_100us |
+|---|---|---|
+| ABC | 66–67 | 133–134 |
+| ACB | 133–134 | 66–67 |
+
+Các giá trị trên là kỳ vọng với nguồn ba pha cân bằng lý tưởng. Lưới thực tế có thể sai lệch.
+
+Lưu ý hai biến này được cập nhật theo từng lần chuẩn bị phát bản tin.
+
+## 7. Kiểm tra trường hợp thiếu pha — A5
+
+| STT | Trạng thái đầu vào | LED A | LED B | LED C | dB | dC | Thực tế / Ghi chú | Kết quả |
+|---|---|---|---|---|---|---|---|---|
+| 1 | Chỉ A | ON | OFF | OFF | 255 | 255 |  |  |
+| 2 | A + B | ON | ON | OFF | 66–67 | 255 |  | Chưa test |
+| 3 | A + C | ON | OFF | ON | 255 | 133–134 |  | Chưa test |
+| 4 | A + B + C | ON | ON | ON | 66–67 | 133–134 |  | Chưa test |
+| 5 | A + C + B | ON | ON | ON | 133–134 | 66–67 |  | Chưa test |
+
+| Mã | Tiêu chí kiểm tra | Số đo thực tế / Ghi chú | Kết quả |
+|---|---|---|---|
+| 07.01 | Master vẫn phát LoRa khi chỉ có pha A. |  |  |
+| 07.02 | Pha không hợp lệ được mã hóa 0xFF. |  |  |
+| 07.03 | Khi khôi phục pha B hoặc C, dữ liệu được cập nhật đúng. |  |  |
+| 07.04 | Không sử dụng lại độ lệch cũ của pha đã mất. |  |  |
+
+Master lấy nguồn từ pha A nên trường hợp mất A hoàn toàn sẽ làm thiết bị mất nguồn.
+
+## 8. Kiểm tra cấu trúc bản tin LoRa — A6
+
+| Biến Watch | Nội dung |
+|---|---|
+| TX_Lora_buff[0] | ID High |
+| TX_Lora_buff[1] | ID Low |
+| TX_Lora_buff[2] | dB |
+| TX_Lora_buff[3] | dC |
+| TX_Lora_buff[4] | Checksum |
+
+Ví dụ ID = 1, thứ tự pha ABC:
+
+00 01 42 85 C8
+
+Ví dụ ID = 1, chỉ có pha A:
+
+00 01 FF FF FF
+
+| Mã | Tiêu chí kiểm tra | Số đo thực tế / Ghi chú | Kết quả |
+|---|---|---|---|
+| 08.01 | ID đóng gói đúng 16 bit. |  |  |
+| 08.02 | Đúng thứ tự các byte. |  |  |
+| 08.03 | Checksum bằng tổng 4 byte đầu lấy 8 bit thấp. |  |  |
+| 08.04 | Độ dài bản tin đúng 5 byte. |  |  |
+
+## 9. Kiểm tra hoạt động phát LoRa — A7
+
+| Mã | Tiêu chí kiểm tra | Số đo thực tế / Ghi chú | Kết quả |
+|---|---|---|---|
+| 09.01 | Tần số cấu hình 922 MHz. |  |  |
+| 09.02 | SF12, BW125 kHz, CR4/5. |  |  |
+| 09.03 | Preamble 10. |  |  |
+| 09.04 | Chu kỳ phát khoảng 1,5 giây. |  |  |
+| 09.05 | LED trạng thái nháy sau khi phát thành công. |  |  |
+| 09.06 | Không bị treo khi phát liên tục. |  |  |
+| 09.07 | Trong lúc phát LoRa, việc phát hiện Zero Crossing vẫn hoạt động bình thường. |  |  |
+
+| Biến Watch | Giá trị kỳ vọng |
+|---|---|
+| send_ok | 1 sau khi phát thành công |
+| cnt_sendOK | Tăng sau mỗi lần phát thành công |
+| cycle_send | 30.000 |
+| cnt_send_cmd | Tăng rồi reset theo chu kỳ |
+| flag_enable_zc | Chờ mốc pha A để phát |
+| flag_send_lora | Yêu cầu phát bản tin |
+
+Lưu ý: Firmware hiện đặt TIME_SEND_CYCLE = 1500000, tương ứng 1,5 giây, mặc dù comment trong code ghi 2 giây.
+
+### Kiểm tra bằng máy hiện sóng
+
+Chân GEN_TRIGGER hiện có sẵn để quan sát hoạt động phát.
+
+| Thông số | Kỳ vọng |
+|---|---|
+| Khoảng cách giữa hai cạnh lên | Khoảng 1.500 ms |
+| Độ rộng xung mức cao | Xấp xỉ 893 ms cộng thời gian xử lý driver |
+| Độ ổn định xung | Không biến thiên bất thường |
+
+Chân này đánh dấu thời gian thực thi LoRa_transmit(). Muốn kiểm chứng đầy đủ D = 922,93 ms cần đo phối hợp với Slave.
+
+Khi đo trên thiết bị có liên quan đến điện lưới, cần bảo đảm cách ly phù hợp cho máy hiện sóng và bộ debug. Không nối kẹp mass máy hiện sóng nối đất vào điểm chưa xác nhận cách ly. Hướng dẫn đo tín hiệu floating của Tektronix.
+
+## 10. Kiểm tra độ ổn định dài hạn
+
+| Mã | Tiêu chí kiểm tra | Số đo thực tế / Ghi chú | Kết quả |
+|---|---|---|---|
+| 10.01 | Chạy liên tục ít nhất 90 phút để đi qua thời điểm timestamp 32 bit quay vòng sau 71,58 phút. |  |  |
+| 10.02 | Không treo MCU. |  |  |
+| 10.03 | Không reset bất thường. |  |  |
+| 10.04 | Không mất trạng thái pha khi điện áp ổn định. |  |  |
+| 10.05 | Không xuất hiện dB, dC bất thường. |  | Chưa test |
+| 10.06 | Không xuất hiện 0xFF khi cả ba pha ổn định. |  | Chưa test |
+| 10.07 | LoRa tiếp tục phát đều. |  |  |
+| 10.08 | Không thay đổi ID và Offset sau khi khởi động lại. |  |  |
+
+### Danh sách biến nên đưa vào Keil Watch
+
+- config_lora
+- vInfor_cache
+- adc_raw
+- phaseA
+- phaseB
+- phaseC
+- ovf_tim3
+- offsetB_100us
+- offsetC_100us
+- TX_Lora_buff
+- cnt_send_cmd
+- cycle_send
+- flag_enable_zc
+- flag_send_lora
+- send_ok
+- cnt_sendOK
+Nên quan sát khi MCU đang chạy liên tục, hạn chế đặt breakpoint trong ISR vì có thể làm sai lệch thời gian đo.
+
+### Bảng tracking kiểm thử Master
+
+| STT | Hạng mục | Kết quả |
+|---|---|---|
+| 01 | Khởi động hệ thống |  |
+| 02 | ADC và Offset |  |
+| 03 | Timer và timestamp |  |
+| 04 | Zero Crossing |  |
+| 05 | Phát hiện có điện, mất điện |  |
+| 06 | Độ lệch pha ABC, ACB | Chưa test |
+| 07 | Hoạt động khi thiếu pha | Còn phần nhiều pha |
+| 08 | Cấu trúc bản tin |  |
+| 09 | Truyền LoRa |  |
+| 10 | Độ ổn định dài hạn |  |
+
+- phaseA.p_cur
+- phaseA.interval_zc
+- phaseA.phase_detected
+- offsetB_100us
+- offsetC_100us

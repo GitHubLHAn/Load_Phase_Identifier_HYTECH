@@ -328,6 +328,12 @@ static inline void Process_Phase_ZC(Phase_Data_t *phase, uint32_t now_time)
     if (phase->mode_det != WAIT_POS_CONFIRM || phase->p_cur < ZC_THRESHOLD_V)
       return;
 
+    /* Mark the first filtered A sample at +6 V for a pending TX. */
+    bool trigger = (phase == &phaseA && flag_enable_zc &&
+                    !(GEN_TRIGGER_GPIO_Port->ODR & GEN_TRIGGER_Pin));
+    if (trigger)
+      HAL_GPIO_WritePin(GEN_TRIGGER_GPIO_Port, GEN_TRIGGER_Pin, GPIO_PIN_SET);
+
     uint32_t zc = phase->pending_zc;
     phase->pending_zc = 0U;
     phase->mode_det = WAIT_NEG;
@@ -340,6 +346,8 @@ static inline void Process_Phase_ZC(Phase_Data_t *phase, uint32_t now_time)
 
     if (!had_previous || interval < RANGE_GRID_L || interval > RANGE_GRID_H)
     {
+      if (trigger)
+        HAL_GPIO_WritePin(GEN_TRIGGER_GPIO_Port, GEN_TRIGGER_Pin, GPIO_PIN_RESET);
       phase->cnt_detect = 0;
       phase->zc_valid = false;
       phase->has_new_edge = false;
@@ -358,6 +366,8 @@ static inline void Process_Phase_ZC(Phase_Data_t *phase, uint32_t now_time)
       mode_buzzer = BUZZER_SET_TRIGGER_PIP;
     }
     phase->has_new_edge = phase->phase_detected && phase->zc_valid;
+    if (trigger && !phase->has_new_edge)
+      HAL_GPIO_WritePin(GEN_TRIGGER_GPIO_Port, GEN_TRIGGER_Pin, GPIO_PIN_RESET);
 }
 
 /* Forward offset (phase_zc - t0) mod T, for nearby 32-bit timestamps. */
@@ -395,23 +405,18 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
       flag_cnt_50us = 0;
 
       Process_Phase_ZC(&phaseA, now_time);
+      bool send_now = flag_enable_zc && phaseA.has_new_edge;
+      if (send_now) flag_enable_zc = false;
+      phaseA.has_new_edge = false;
+
       Process_Phase_ZC(&phaseB, now_time);
       Process_Phase_ZC(&phaseC, now_time);
 
-      // Nếu Pha A có cạnh lên và đang đợi kiểm tra đồng bộ ZC
-      if (phaseA.has_new_edge) 
+      if (send_now)
       {
-        phaseA.has_new_edge = false; // Xóa cờ ngay
-        if (flag_enable_zc) 
-        {
-          flag_enable_zc = false;
-          if (phaseA.phase_detected && phaseA.zc_valid)
-          {
-            offsetB_100us = EncodePhaseOffset(phaseA.now_zc, &phaseB);
-            offsetC_100us = EncodePhaseOffset(phaseA.now_zc, &phaseC);
-            flag_send_lora = true;
-          }
-        }
+        offsetB_100us = EncodePhaseOffset(phaseA.now_zc, &phaseB);
+        offsetC_100us = EncodePhaseOffset(phaseA.now_zc, &phaseC);
+        flag_send_lora = true;
       }
       phaseB.has_new_edge = false;
       phaseC.has_new_edge = false;
@@ -1148,12 +1153,10 @@ void Handle_LoRa_TX(void)
 	TX_Lora_buff[3] = offsetC_100us;
 	TX_Lora_buff[4] = TX_Lora_buff[0] + TX_Lora_buff[1] + TX_Lora_buff[2] + TX_Lora_buff[3];
 								
-  HAL_GPIO_WritePin(GEN_TRIGGER_GPIO_Port, GEN_TRIGGER_Pin, GPIO_PIN_SET);
 	send_ok = LoRa_transmit(&vLoRa, (uint8_t*)TX_Lora_buff, 5, 10000000);
-  HAL_GPIO_WritePin(GEN_TRIGGER_GPIO_Port, GEN_TRIGGER_Pin, GPIO_PIN_RESET);
 
 	if(send_ok == 1){
-		//HAL_GPIO_TogglePin(LED_DEBUG_ON_BOARD_GPIO_Port, LED_DEBUG_ON_BOARD_Pin);
+		HAL_GPIO_WritePin(GEN_TRIGGER_GPIO_Port, GEN_TRIGGER_Pin, GPIO_PIN_RESET);
 		cnt_sendOK++;
 		mode_led = MODE_SET_FLASH_1;
 		//mode_buzzer = BUZZER_SET_TRIGGER_PIP;
