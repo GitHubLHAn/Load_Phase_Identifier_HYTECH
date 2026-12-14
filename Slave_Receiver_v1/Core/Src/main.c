@@ -167,8 +167,6 @@ typedef struct {
     uint16_t cnt_low_bat;
     uint16_t cnt_full_bat;
 
-    bool flag_track_charge_full;
-
     uint32_t last_time;
     uint32_t interval_time;
     uint32_t now_time;
@@ -486,6 +484,34 @@ void Battery_init(Battery_Data_t* pBat, volatile  uint16_t* adc_raw_ptr){
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
+static void WaitForSetID(void)
+{
+    // LoRa_receive truncates to buffer size. Byte 6 rejects oversized frames.
+    uint8_t rx[6];
+    ON_LED_PA(); ON_LED_PB(); ON_LED_PC(); HAL_Delay(100);
+    LoRa_write(&vLoRa, RegIrqFlags, 0xFFU);
+    LoRa_startReceiving(&vLoRa);
+    while (1) {
+        if (HAL_GetTick() & 256U) { ON_LED_STATUS_G(); }
+        else { OFF_LED_STATUS(); }
+
+        uint8_t irq = LoRa_read(&vLoRa, RegIrqFlags);
+        if (irq & 0x40U) { // RxDone
+            uint8_t len = LoRa_receive(&vLoRa, rx, sizeof rx);
+            if (!(irq & 0x20U) && len == 5U && rx[0] == 0xACU && rx[1] == 0xCAU &&
+                rx[4] == (uint8_t)(rx[0] + rx[1] + rx[2] + rx[3])) {
+                newIDset = ((uint16_t)rx[2] << 8) | rx[3];
+                flag_setID = 1U;
+                break;
+            }
+        }
+        HAL_Delay(2);
+    }
+    LoRa_gotoMode(&vLoRa, STNBY_MODE);
+    // Discard the SET ID interrupt before normal LoRa reception resumes.
+    flag_Lora_Rx = false;
+    ON_LED_PA(); ON_LED_PB(); ON_LED_PC();
+}
 
 /* USER CODE END 0 */
 
@@ -526,6 +552,7 @@ int main(void)
   MX_TIM3_Init();
   MX_TIM2_Init();
   /* USER CODE BEGIN 2 */
+  bool waitForID = Flash_Boot_Begin();
 
 	ON_LED_DEBUG();
   ON_LED_STATUS_G();
@@ -546,6 +573,7 @@ int main(void)
 		OFF_LED_DEBUG();
 		HAL_Delay(15);
 	}
+  if (waitForID) WaitForSetID();
   LoRa_startReceiving(&vLoRa);
   // Config Lora ok
   OFF_LED_DEBUG();
@@ -569,6 +597,7 @@ int main(void)
 	BUZZER_OFF(); HAL_Delay(100);
   OFF_LED_PC();
 	
+  Flash_Boot_Complete();
 	HAL_TIM_Base_Start_IT(&htim1);
   HAL_TIM_Base_Start_IT(&htim3);
 	

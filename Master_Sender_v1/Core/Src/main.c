@@ -437,6 +437,33 @@ void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin)
 	}
 
 
+static void WaitForSetID(void)
+{
+    // LoRa_receive truncates to buffer size. Byte 6 rejects oversized frames.
+    uint8_t rx[6];
+    ON_LED_PA(); ON_LED_PB(); ON_LED_PC();HAL_Delay(100);
+    LoRa_write(&vLoRa, RegIrqFlags, 0xFFU);
+    LoRa_startReceiving(&vLoRa);
+    while (1) {
+        if (HAL_GetTick() & 256U) { ON_LED_STATUS_1(); }
+        else { OFF_LED_STATUS(); }
+
+        uint8_t irq = LoRa_read(&vLoRa, RegIrqFlags);
+        if (irq & 0x40U) { // RxDone
+            uint8_t len = LoRa_receive(&vLoRa, rx, sizeof rx);
+            if (!(irq & 0x20U) && len == 5U && rx[0] == 0xACU && rx[1] == 0xCAU &&
+                rx[4] == (uint8_t)(rx[0] + rx[1] + rx[2] + rx[3])) {
+                newIDset = ((uint16_t)rx[2] << 8) | rx[3];
+                flag_setID = 1U;
+                break;
+            }
+        }
+        HAL_Delay(2);
+    }
+    LoRa_gotoMode(&vLoRa, STNBY_MODE);
+    ON_LED_PA(); ON_LED_PB(); ON_LED_PC();
+}
+
 /* USER CODE END 0 */
 
 /**
@@ -476,6 +503,7 @@ int main(void)
   MX_TIM3_Init();
   MX_TIM2_Init();
   /* USER CODE BEGIN 2 */
+  bool waitForID = Flash_Boot_Begin();
   ON_LED_DEBUG();
   ON_LED_STATUS_1();
 	
@@ -495,7 +523,7 @@ int main(void)
 		OFF_LED_DEBUG();
 		HAL_Delay(15);
 	}
-  //LoRa_startReceiving(&vLoRa);
+  if (waitForID) WaitForSetID();
   // Config Lora ok
   OFF_LED_DEBUG();
   OFF_LED_STATUS();
@@ -518,6 +546,7 @@ int main(void)
 	BUZZER_OFF(); HAL_Delay(200);
   OFF_LED_PC();
 
+  Flash_Boot_Complete();
   HAL_TIM_Base_Start_IT(&htim1);
   HAL_TIM_Base_Start_IT(&htim3);
 
