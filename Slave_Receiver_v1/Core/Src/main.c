@@ -88,10 +88,10 @@
 #define LOSS_GRID_TIMEOUT 1000   //   100ms/0.1ms = 1000
 #define NO_GRID_STANDBY_TIMEOUT_MS (30UL * 60UL * 1000UL)
 
-#define BATTERY_LOW   9.6
-#define BATTERY_FULL  12.2
-#define V_CHARGER_ON 0.2
-#define V_CHARGER_OFF 0.2
+#define BATTERY_LOW   9.6f
+#define BATTERY_FULL  12.2f
+#define V_CHARGER_ON 0.2f
+#define V_CHARGER_OFF 0.2f
 
 typedef struct
 {
@@ -151,7 +151,6 @@ typedef struct {
     volatile uint16_t cnt_detect;
     volatile uint32_t pending_zc;
     volatile uint32_t last_zc;
-    volatile uint32_t now_zc;
     volatile uint32_t interval_zc;
     volatile bool has_new_edge;          // Cờ báo hiệu có cạnh lên mới cho Main xử lý
 
@@ -246,7 +245,6 @@ Battery_Data_t battery;
 
 // For calib ADC at zeropoint
 uint8_t flag_get_zero = 0;
-uint16_t offset_pS = 0;
 
 // For logging
 uint8_t flag_tx_log = 0;
@@ -310,7 +308,7 @@ static void ResetGridCycle(void)
     MA_Init(&grid_cycle_filter, 0U, MA_SIZE_GRID_CYCLE);
 }
 
-/* Diagnostic only. During warm-up, average only actual valid periods. */
+/* Calculate the moving average grid period for phase matching. */
 static void UpdateGridCycle(uint32_t interval_us)
 {
     uint32_t sum = MA_UpdateSum(&grid_cycle_filter, (uint16_t)interval_us);
@@ -331,7 +329,6 @@ void Phase_init(Phase_Data_t* p_data, volatile  uint16_t* adc_raw_ptr, uint16_t 
     p_data->cnt_detect = 0;
     p_data->pending_zc = 0U;
     p_data->last_zc = 0;
-    p_data->now_zc = 0;
     p_data->interval_zc = 0;
     ResetGridCycle();
     p_data->phase_detected = false;
@@ -416,7 +413,6 @@ static inline void Process_Phase_ZC(Phase_Data_t *phase, uint32_t now_time)
     phase->interval_zc = interval;
     UpdateGridCycle(phase->interval_zc);
     phase->last_zc = zc;
-    phase->now_zc = zc;
     phase->zc_valid = true;
 
     if (!phase->phase_detected && ++phase->cnt_detect == TIME_DET_PHASE)
@@ -436,7 +432,7 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
     cnt_handle_led++;
     cnt_handle_buzzer++;
     
-    if(++flag_cnt_50us >= 2)    // 50us or 100us
+    if(++flag_cnt_50us >= 2)    // 100us
     {
       uint32_t now_time = GetTimeUs();
       flag_cnt_50us = 0;
@@ -483,7 +479,6 @@ void Battery_init(Battery_Data_t* pBat, volatile  uint16_t* adc_raw_ptr){
 
     pBat->cnt_low_bat = 0;
     pBat->cnt_full_bat = 0;
-    pBat->flag_track_charge_full = false;
     MA_Init(&pBat->filter, 0, MA_SIZE_BAT);
 }
 
@@ -627,7 +622,7 @@ int main(void)
 		// Set ID
 		Set_ID();
 
-    // Enter Standby after 10 minutes without a valid grid phase.
+    // Enter Standby after 30 minutes without a valid grid phase.
     Sleep_MCU_Handle();
 
 #ifdef DEBUG
@@ -1081,7 +1076,7 @@ void Get_Offset(void)
     HAL_Delay(1);
   }
 
-  offset_pS = sumS/1000;
+  uint16_t offset_pS = sumS/1000;
 
   vInfor_cache.zero_pS = offset_pS;
   if(Update_NEW_Infor() == UPDATE_SUCCESS){
@@ -1374,7 +1369,13 @@ void Handle_LoRa_RX(void)
         flag_Lora_Rx = false;
         if (slave_status == BAT_LOW || slave_status == ON_CHARGE) return;
 
-        rec_ok = LoRa_receive(&vLoRa, RX_LoRa_buff, 5);
+        /* Read one extra byte so oversized packets cannot look like 5-byte frames. */
+        rec_ok = LoRa_receive(&vLoRa, RX_LoRa_buff, 6U);
+        if (rec_ok != 5U)
+        {
+            memset(RX_LoRa_buff, 0, MAX_SIZE_LORA);
+            return;
+        }
         uint8_t checksum = RX_LoRa_buff[0] + RX_LoRa_buff[1] + RX_LoRa_buff[2] + RX_LoRa_buff[3];
         uint16_t check_id = ((uint16_t)RX_LoRa_buff[0] << 8) | RX_LoRa_buff[1];
         /* 0..199 in 100 us units, or 0xFF for a missing phase. */
@@ -1389,11 +1390,9 @@ void Handle_LoRa_RX(void)
         mode_led = MODE_SET_FLASH_G;
         rx_time = GetTimeUs();
         /* PA8 scope pulse for a validated reference, once per packet. */
-        if (rec_ok == 5U)
-        {
-            HAL_GPIO_WritePin(GEN_TRIGGER_GPIO_Port, GEN_TRIGGER_Pin, GPIO_PIN_SET);
-            rx_trigger_ticks = 20U;
-        }
+        cnt_recOK++;
+        HAL_GPIO_WritePin(GEN_TRIGGER_GPIO_Port, GEN_TRIGGER_Pin, GPIO_PIN_SET);
+        rx_trigger_ticks = 20U;
         packet_loss_count = loss_count;
     }
 

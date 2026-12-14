@@ -72,7 +72,7 @@
 
 #define TIME_DET_PHASE 100   // 2s
 #define LOSS_GRID_TIMEOUT 1000   //   100ms/0.1ms = 1000
-#define TIME_SEND_CYCLE   1500000   // 2s
+#define TIME_SEND_CYCLE   1500000   // 1.5s
 
 
 typedef struct
@@ -124,7 +124,6 @@ typedef struct {
   volatile uint16_t cnt_detect;
   volatile uint32_t pending_zc;
   volatile uint32_t last_zc;
-  volatile uint32_t now_zc;
   volatile uint32_t interval_zc;
   volatile bool has_new_edge;          // Cờ báo hiệu có cạnh lên mới cho Main xử lý
 
@@ -199,9 +198,6 @@ volatile uint16_t adc_raw[3];
 
 // For calib ADC at zeropoint
 uint8_t flag_get_zero = 0;
-uint16_t offset_pA = 0;
-uint16_t offset_pB = 0;
-uint16_t offset_pC = 0;
 
 // For logging
 uint32_t stt = 0;
@@ -265,7 +261,6 @@ void Phase_init(Phase_Data_t* p_data, volatile  uint16_t* adc_raw_ptr, uint16_t 
     p_data->cnt_detect = 0;
     p_data->pending_zc = 0U;
     p_data->last_zc = 0;
-    p_data->now_zc = 0;
     p_data->interval_zc = 0;
     p_data->phase_detected = false;
     p_data->zc_valid = false;
@@ -357,7 +352,6 @@ static inline void Process_Phase_ZC(Phase_Data_t *phase, uint32_t now_time)
     phase->cnt_det_loss_grid = 0;
     phase->interval_zc = interval;
     phase->last_zc = zc;
-    phase->now_zc = zc;
     phase->zc_valid = true;
 
     if (!phase->phase_detected && ++phase->cnt_detect == TIME_DET_PHASE)
@@ -414,8 +408,8 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
 
       if (send_now)
       {
-        offsetB_100us = EncodePhaseOffset(phaseA.now_zc, &phaseB);
-        offsetC_100us = EncodePhaseOffset(phaseA.now_zc, &phaseC);
+        offsetB_100us = EncodePhaseOffset(phaseA.last_zc, &phaseB);
+        offsetC_100us = EncodePhaseOffset(phaseA.last_zc, &phaseC);
         flag_send_lora = true;
       }
       phaseB.has_new_edge = false;
@@ -1011,9 +1005,9 @@ void Get_Offset(void)
     HAL_Delay(1);
   }
 
-  offset_pA = sumA / 1000;
-  offset_pB = sumB / 1000;
-  offset_pC = sumC / 1000;
+  uint16_t offset_pA = sumA / 1000;
+  uint16_t offset_pB = sumB / 1000;
+  uint16_t offset_pC = sumC / 1000;
 	
   vInfor_cache.zero_pA = offset_pA;
   vInfor_cache.zero_pB = offset_pB;
@@ -1154,9 +1148,8 @@ void Handle_LoRa_TX(void)
 	TX_Lora_buff[4] = TX_Lora_buff[0] + TX_Lora_buff[1] + TX_Lora_buff[2] + TX_Lora_buff[3];
 								
 	send_ok = LoRa_transmit(&vLoRa, (uint8_t*)TX_Lora_buff, 5, 10000000);
-
+  HAL_GPIO_WritePin(GEN_TRIGGER_GPIO_Port, GEN_TRIGGER_Pin, GPIO_PIN_RESET);
 	if(send_ok == 1){
-		HAL_GPIO_WritePin(GEN_TRIGGER_GPIO_Port, GEN_TRIGGER_Pin, GPIO_PIN_RESET);
 		cnt_sendOK++;
 		mode_led = MODE_SET_FLASH_1;
 		//mode_buzzer = BUZZER_SET_TRIGGER_PIP;
