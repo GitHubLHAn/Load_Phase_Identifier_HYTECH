@@ -241,9 +241,6 @@ volatile uint16_t adc_raw[2];
 // Battery measurement
 Battery_Data_t battery;
 
-// For calib ADC at zeropoint
-uint8_t flag_get_zero = 0;
-
 // For logging
 uint8_t flag_tx_log = 0;
 char uart_tx_log[100];
@@ -271,7 +268,7 @@ static void MX_TIM3_Init(void);
 static void MX_TIM2_Init(void);
 /* USER CODE BEGIN PFP */
 void Set_ID(void);
-void Get_Offset(void);
+void Check_Setup(void);
 void Handle_LED(void);
 void Handle_Buzzer(void);
 void Battery_Handle(Battery_Data_t *pBat);
@@ -601,13 +598,9 @@ int main(void)
 	HAL_TIM_Base_Start_IT(&htim1);
   HAL_TIM_Base_Start_IT(&htim3);
 	
-	uint16_t cnt_get_zero = 0;
-	while(HAL_GPIO_ReadPin(SET_MODE_GPIO_Port, SET_MODE_Pin) == GPIO_PIN_RESET){
-		if(++cnt_get_zero == 3000){
-			flag_get_zero = true;
-			break;
-		}
-	}
+	Check_Setup();
+	// Resume continuous RX after WaitForSetID leaves the radio in standby.
+	LoRa_startReceiving(&vLoRa);
 	
 	// Battery meas stable
 	uint8_t cnt_try = 50;
@@ -645,8 +638,6 @@ int main(void)
     // Battery Voltage Meas
     Battery_Handle(&battery);
 
-		// Get offset for ADC measurement
-    Get_Offset();
 		
 		// Set ID
 		Set_ID();
@@ -1092,11 +1083,18 @@ static void MX_GPIO_Init(void)
 
 /* USER CODE BEGIN 4 */
 
-void Get_Offset(void)
+void Check_Setup(void)    // set zero ADC and set ID
 {  
-  if(flag_get_zero == 0) return;
-  flag_get_zero = 0;
+  uint16_t cnt = 0;
+	while(HAL_GPIO_ReadPin(SET_MODE_GPIO_Port, SET_MODE_Pin) == GPIO_PIN_RESET){
+		if(++cnt >= 5000){
+			break;
+		}
+	}
 
+  if(cnt < 5000) return;
+
+  // Set Zero offset ADC
   uint32_t sumS = 0;
 
   for(int i=0; i<1000; i++)
@@ -1118,6 +1116,10 @@ void Get_Offset(void)
       HAL_Delay(100);
     }
   }
+  HAL_Delay(100);
+  
+  // Set ID
+  WaitForSetID();
 }
 
 void Set_ID(void)
