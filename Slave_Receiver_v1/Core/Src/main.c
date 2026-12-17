@@ -507,7 +507,7 @@ static void WaitForSetID(void)
     LoRa_gotoMode(&vLoRa, STNBY_MODE);
     // Discard the SET ID interrupt before normal LoRa reception resumes.
     flag_Lora_Rx = false;
-    ON_LED_PA(); ON_LED_PB(); ON_LED_PC();
+    OFF_LED_PA(); OFF_LED_PB(); OFF_LED_PC();
 }
 
 /* USER CODE END 0 */
@@ -624,8 +624,6 @@ int main(void)
 		
 		tick_slave++;
 		
-
-
 		// Handle receive packet Lora
 		Handle_LoRa_RX();
 		
@@ -637,7 +635,6 @@ int main(void)
 
     // Battery Voltage Meas
     Battery_Handle(&battery);
-
 		
 		// Set ID
 		Set_ID();
@@ -1107,7 +1104,7 @@ void Check_Setup(void)    // set zero ADC and set ID
 
   vInfor_cache.zero_pS = offset_pS;
   if(Update_NEW_Infor() == UPDATE_SUCCESS){
-    mode_buzzer = BUZZER_ON;
+    BUZZER_ON();
   }else{
     while(1){
       ON_LED_PA();ON_LED_PB();ON_LED_PC();BUZZER_ON();
@@ -1129,6 +1126,7 @@ void Set_ID(void)
   
   vInfor_cache.id = newIDset;
   if(Update_NEW_Infor() == UPDATE_SUCCESS){
+		HAL_Delay(500);
     mode_buzzer = BUZZER_ON;
   }else{
     while(1){

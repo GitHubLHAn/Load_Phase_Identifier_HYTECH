@@ -421,17 +421,12 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
 }
 
 
-void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin)
-	{
-		/* Prevent unused argument(s) compilation warning */
-		UNUSED(GPIO_Pin);
+//void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin)
+//{
+//	/* Prevent unused argument(s) compilation warning */
+//	UNUSED(GPIO_Pin);
 
-//		if(GPIO_Pin == vLoRa.DIO0_pin)
-//		{
-//			num_RX_irq_LoRa++;
-//			flag_Lora_Rx = 1;	 
-//		}	
-	}
+//}
 
 
 static void WaitForSetID(void)
@@ -458,7 +453,7 @@ static void WaitForSetID(void)
         HAL_Delay(2);
     }
     LoRa_gotoMode(&vLoRa, STNBY_MODE);
-    ON_LED_PA(); ON_LED_PB(); ON_LED_PC();
+    OFF_LED_PA(); OFF_LED_PB(); OFF_LED_PC();
 }
 
 /* USER CODE END 0 */
@@ -1034,7 +1029,7 @@ void Check_Setup(void)    // set zero ADC and set ID
   vInfor_cache.zero_pB = offset_pB;
   vInfor_cache.zero_pC = offset_pC;
   if(Update_NEW_Infor() == UPDATE_SUCCESS){
-    mode_buzzer = BUZZER_ON;
+    BUZZER_ON();
   }else{
     while(1){
       ON_LED_PA();ON_LED_PB();ON_LED_PC();BUZZER_ON();
@@ -1056,6 +1051,7 @@ void Set_ID(void)
   
   vInfor_cache.id = newIDset;
   if(Update_NEW_Infor() == UPDATE_SUCCESS){
+		HAL_Delay(500);
     mode_buzzer = BUZZER_ON;
   }else{
     while(1){
