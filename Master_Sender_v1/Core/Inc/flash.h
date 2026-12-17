@@ -11,8 +11,11 @@
 #include "main.h"
 
 #include <string.h>
+#include <stdbool.h>
 
 /*DEFINE*/
+	#define ADDRESS_BOOT_STORAGE 0x0800F800UL
+	#define BOOT_COUNT_LIMIT     10U
 	#define ADDRESS_DATA_STORAGE 0x800FC00
 	
 	#define UPDATE_ERROR 0x4E
@@ -45,6 +48,9 @@
 	void Flash_Read_Array(uint32_t address, uint8_t *arr, uint16_t len);
 	
 	void Flash_Read_Struct(uint32_t address, info_t *data);
+
+	bool Flash_Boot_Begin(void);
+	void Flash_Boot_Complete(void);
 
 	void Load_Infor_Func(void);
 	

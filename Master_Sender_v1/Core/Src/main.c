@@ -61,13 +61,18 @@
 
 #define CYCLE_GRID 20000
 
-#define GRID_THRESHOLD 300
+#define ADC_VREF_V       3.3f
+#define ADC_MAX_CODE     4095.0f
+#define GRID_RTD         800000.0f
+#define GRID_KAMP        2468.0f
+#define VOLTS_PER_COUNT  ((ADC_VREF_V / ADC_MAX_CODE) * (GRID_RTD / GRID_KAMP))
+#define ZC_THRESHOLD_V   6.0f
 #define RANGE_GRID_L 19000        // 5%
 #define RANGE_GRID_H 21000
 
 #define TIME_DET_PHASE 100   // 2s
-#define LOSS_GRID_TIMEOUT 2500   //   100ms/0.1ms = 1000
-#define TIME_SEND_CYCLE   1500000   // 2s
+#define LOSS_GRID_TIMEOUT 1000   //   100ms/0.1ms = 1000
+#define TIME_SEND_CYCLE   1500000   // 1.5s
 
 
 typedef struct
@@ -102,7 +107,7 @@ typedef enum
 {
   WAIT_NEG = 1,
   WAIT_ZC_UP = 2,
-  WAIT_POS = 3,
+  WAIT_POS_CONFIRM = 3,
   LOSS_GRID = 4,
 }MODE_DETECT_e;
 
@@ -111,11 +116,14 @@ typedef struct {
   MA_Filter_t filter;         // Trỏ tới bộ lọc tương ứng
   uint16_t zero_val;     // Giá trị ZERO_PX
   volatile bool phase_detected;
-  volatile uint16_t p_cur;
-  volatile uint16_t p_prev;
+  volatile bool zc_valid;
+  bool has_previous;
+  uint32_t prev_crossing;
+  volatile float p_cur;
+  volatile float p_prev;
   volatile uint16_t cnt_detect;
+  volatile uint32_t pending_zc;
   volatile uint32_t last_zc;
-  volatile uint32_t now_zc;
   volatile uint32_t interval_zc;
   volatile bool has_new_edge;          // Cờ báo hiệu có cạnh lên mới cho Main xử lý
 
@@ -183,16 +191,10 @@ volatile bool flag_send_lora = false;
 // Phase variables	
 Phase_Data_t phaseA, phaseB, phaseC;
 
-volatile uint16_t delta_pAB = 0, delta_pAC = 0;
+volatile uint8_t offsetB_100us, offsetC_100us;
 		
 // ADC measurement variables
 volatile uint16_t adc_raw[3];
-
-// For calib ADC at zeropoint
-uint8_t flag_get_zero = 0;
-uint16_t offset_pA = 0;
-uint16_t offset_pB = 0;
-uint16_t offset_pC = 0;
 
 // For logging
 uint32_t stt = 0;
@@ -225,7 +227,7 @@ static void MX_TIM2_Init(void);
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
 void Set_ID(void);
-void Get_Offset(void);
+void Check_Setup(void);
 void Handle_LED(void);
 void Handle_Buzzer(void);
 void Handle_LoRa_TX(void);
@@ -233,7 +235,7 @@ void OFF_LED_STATUS(void);
 void ON_LED_STATUS_1(void);
 void ON_LED_STATUS_2(void);
 void MA_Init(MA_Filter_t *f, uint16_t init_value);
-uint16_t MA_Update(MA_Filter_t *f, uint16_t sample);
+uint32_t MA_UpdateSum(MA_Filter_t *f, uint16_t sample);
 
 uint32_t GetTimeUs(){
   uint32_t ovf1, ovf2;
@@ -251,13 +253,16 @@ uint32_t GetTimeUs(){
 void Phase_init(Phase_Data_t* p_data, volatile  uint16_t* adc_raw_ptr, uint16_t zero_val){
     p_data->adc_raw_ptr = adc_raw_ptr;
     p_data->zero_val = zero_val;
-    p_data->p_cur = 0;
-    p_data->p_prev = 0;
+    p_data->p_cur = 0.0f;
+    p_data->p_prev = 0.0f;
     p_data->cnt_detect = 0;
+    p_data->pending_zc = 0U;
     p_data->last_zc = 0;
-    p_data->now_zc = 0;
     p_data->interval_zc = 0;
     p_data->phase_detected = false;
+    p_data->zc_valid = false;
+    p_data->has_previous = false;
+    p_data->prev_crossing = 0U;
     p_data->has_new_edge = false;
     MA_Init(&p_data->filter, zero_val);
 
@@ -267,77 +272,113 @@ void Phase_init(Phase_Data_t* p_data, volatile  uint16_t* adc_raw_ptr, uint16_t 
 
 static inline void Process_Phase_ZC(Phase_Data_t *phase, uint32_t now_time)
 {
-    phase->p_cur = MA_Update(&phase->filter, *(phase->adc_raw_ptr));
+    /* Subtract the ADC offset before scaling the five-sample mean.
+       Keep the full sum to preserve fractional counts near zero. */
+    int32_t sum = (int32_t)MA_UpdateSum(&phase->filter, *phase->adc_raw_ptr);
+    int32_t centered = sum - (int32_t)phase->zero_val * MA_SIZE_PHASE_ZC;
+    phase->p_cur = (float)centered * (VOLTS_PER_COUNT / MA_SIZE_PHASE_ZC);
 
-    if(phase->phase_detected){
-      if(++phase->cnt_det_loss_grid >= LOSS_GRID_TIMEOUT) {
+    if (phase->has_previous || phase->mode_det != WAIT_NEG)
+    {
+      if (++phase->cnt_det_loss_grid >= LOSS_GRID_TIMEOUT)
         phase->mode_det = LOSS_GRID;
-        phase->cnt_det_loss_grid = 0;
-      }
     }
+    else
+      phase->cnt_det_loss_grid = 0;
 
     switch(phase->mode_det)
     {
       case WAIT_NEG:
-        if (phase->p_cur < phase->zero_val - GRID_THRESHOLD)
-        {
-          if(phase->phase_detected == true){
-            phase->mode_det = WAIT_ZC_UP;
-          }else{
-            phase->mode_det = WAIT_POS;
-          }
-        }
+        if (phase->p_cur < -ZC_THRESHOLD_V)
+          phase->mode_det = WAIT_ZC_UP;
         break;
-      case WAIT_POS:
-        if (phase->p_cur > phase->zero_val + GRID_THRESHOLD)
-        {
-          if(++phase->cnt_detect == TIME_DET_PHASE){
-            phase->phase_detected = true;
-						mode_buzzer = BUZZER_SET_TRIGGER_PIP;   // only on MASTER
-          }
-          phase->mode_det = WAIT_NEG;
-        }
-        break;
-      case WAIT_ZC_UP: 
-			{
-        uint32_t itv_lZC = now_time - phase->last_zc;
 
-        /* Rising Zero-Cross */
-        if (phase->p_prev <= phase->zero_val && phase->p_cur>phase->zero_val)
+      case WAIT_ZC_UP:
+        if (phase->p_prev <= 0.0f && phase->p_cur > 0.0f)
         {
-            /* First edge after startup or loss-grid */
-            if (phase->last_zc == 0U)
-            {
-                phase->last_zc = now_time;
-            }
-            else
-            {
-                while(itv_lZC > RANGE_GRID_H){
-                  itv_lZC -= CYCLE_GRID;
-                }
-                if ((itv_lZC >= RANGE_GRID_L) && (itv_lZC <= RANGE_GRID_H))
-                {
-                  phase->now_zc       = now_time;
-                  phase->interval_zc  = itv_lZC;
-                    
-                  phase->has_new_edge = true;
-                  phase->last_zc = now_time;
-                  phase->cnt_det_loss_grid = 0;
-                }			
-            }
-            phase->mode_det = WAIT_NEG;
+          phase->pending_zc = now_time;
+          phase->mode_det = WAIT_POS_CONFIRM;
         }
-        phase->p_prev = phase->p_cur;
         break;
-			}
+
+      case WAIT_POS_CONFIRM:
+        if (phase->p_cur <= 0.0f)
+        {
+          /* Cancel a false crossing; wait for the next rising edge. */
+          phase->pending_zc = 0U;
+          phase->mode_det = WAIT_ZC_UP;
+        }
+        break;
+
       case LOSS_GRID:
-        phase->phase_detected = false;
-        phase->cnt_detect  = 0;
-        phase->last_zc     = 0;
-        phase->now_zc = 0;
-        phase->mode_det = WAIT_NEG;
-        break;
-    }   
+        Phase_init(phase, phase->adc_raw_ptr, phase->zero_val);
+        return;
+    }
+    phase->p_prev = phase->p_cur;
+
+    /* A single sample may cross both zero and the positive threshold. */
+    if (phase->mode_det != WAIT_POS_CONFIRM || phase->p_cur < ZC_THRESHOLD_V)
+      return;
+
+    /* Mark the first filtered A sample at +6 V for a pending TX. */
+    bool trigger = (phase == &phaseA && flag_enable_zc &&
+                    !(GEN_TRIGGER_GPIO_Port->ODR & GEN_TRIGGER_Pin));
+    if (trigger)
+      HAL_GPIO_WritePin(GEN_TRIGGER_GPIO_Port, GEN_TRIGGER_Pin, GPIO_PIN_SET);
+
+    uint32_t zc = phase->pending_zc;
+    phase->pending_zc = 0U;
+    phase->mode_det = WAIT_NEG;
+
+    /* Keep the previous crossing separate from the last valid timestamp. */
+    uint32_t interval = zc - phase->prev_crossing;
+    bool had_previous = phase->has_previous;
+    phase->prev_crossing = zc;
+    phase->has_previous = true;
+
+    if (!had_previous || interval < RANGE_GRID_L || interval > RANGE_GRID_H)
+    {
+      if (trigger)
+        HAL_GPIO_WritePin(GEN_TRIGGER_GPIO_Port, GEN_TRIGGER_Pin, GPIO_PIN_RESET);
+      phase->cnt_detect = 0;
+      phase->zc_valid = false;
+      phase->has_new_edge = false;
+      return;
+    }
+
+    phase->cnt_det_loss_grid = 0;
+    phase->interval_zc = interval;
+    phase->last_zc = zc;
+    phase->zc_valid = true;
+
+    if (!phase->phase_detected && ++phase->cnt_detect == TIME_DET_PHASE)
+    {
+      phase->phase_detected = true;
+      mode_buzzer = BUZZER_SET_TRIGGER_PIP;
+    }
+    phase->has_new_edge = phase->phase_detected && phase->zc_valid;
+    if (trigger && !phase->has_new_edge)
+      HAL_GPIO_WritePin(GEN_TRIGGER_GPIO_Port, GEN_TRIGGER_Pin, GPIO_PIN_RESET);
+}
+
+/* Forward offset (phase_zc - t0) mod T, for nearby 32-bit timestamps. */
+static inline uint16_t PhaseOffsetUs(uint32_t t0, uint32_t phase_zc)
+{
+    uint32_t age = t0 - phase_zc;
+    /* A later crossing may already be confirmed while A waits for +6 V. */
+    if (age > INT32_MAX)
+        return (uint16_t)((phase_zc - t0) % CYCLE_GRID);
+
+    uint32_t remainder = age % CYCLE_GRID;
+    return (uint16_t)(remainder == 0U ? 0U : CYCLE_GRID - remainder);
+}
+
+/* Valid offsets occupy 0..199. Reserve 0xFF for a missing crossing. */
+static inline uint8_t EncodePhaseOffset(uint32_t t0, const Phase_Data_t *phase)
+{
+    if (!phase->phase_detected || !phase->zc_valid)
+        return 0xFFU;
+    return (uint8_t)(PhaseOffsetUs(t0, phase->last_zc) / 100U);
 }
 
 void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
@@ -355,28 +396,18 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
       flag_cnt_50us = 0;
 
       Process_Phase_ZC(&phaseA, now_time);
+      bool send_now = flag_enable_zc && phaseA.has_new_edge;
+      if (send_now) flag_enable_zc = false;
+      phaseA.has_new_edge = false;
+
       Process_Phase_ZC(&phaseB, now_time);
       Process_Phase_ZC(&phaseC, now_time);
 
-      // Nếu Pha A có cạnh lên và đang đợi kiểm tra đồng bộ ZC
-      if (phaseA.has_new_edge) 
+      if (send_now)
       {
-        phaseA.has_new_edge = false; // Xóa cờ ngay
-        if (flag_enable_zc) 
-        {
-          flag_enable_zc = false;
-          if (phaseA.phase_detected) 
-          {
-            delta_pAB = 1;
-            delta_pAC = 2;
-            if(phaseB.phase_detected && phaseC.phase_detected)
-            {
-              delta_pAB = phaseA.now_zc - phaseB.last_zc;
-              delta_pAC = phaseA.now_zc - phaseC.last_zc;
-            }
-            flag_send_lora = true;
-          }
-        }
+        offsetB_100us = EncodePhaseOffset(phaseA.last_zc, &phaseB);
+        offsetC_100us = EncodePhaseOffset(phaseA.last_zc, &phaseC);
+        flag_send_lora = true;
       }
       phaseB.has_new_edge = false;
       phaseC.has_new_edge = false;
@@ -390,18 +421,40 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
 }
 
 
-void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin)
-	{
-		/* Prevent unused argument(s) compilation warning */
-		UNUSED(GPIO_Pin);
+//void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin)
+//{
+//	/* Prevent unused argument(s) compilation warning */
+//	UNUSED(GPIO_Pin);
 
-//		if(GPIO_Pin == vLoRa.DIO0_pin)
-//		{
-//			num_RX_irq_LoRa++;
-//			flag_Lora_Rx = 1;	 
-//		}	
-	}
+//}
 
+
+static void WaitForSetID(void)
+{
+    // LoRa_receive truncates to buffer size. Byte 6 rejects oversized frames.
+    uint8_t rx[6];
+    ON_LED_PA(); ON_LED_PB(); ON_LED_PC();HAL_Delay(100);
+    LoRa_write(&vLoRa, RegIrqFlags, 0xFFU);
+    LoRa_startReceiving(&vLoRa);
+    while (1) {
+        if (HAL_GetTick() & 256U) { ON_LED_STATUS_1(); }
+        else { OFF_LED_STATUS(); }
+
+        uint8_t irq = LoRa_read(&vLoRa, RegIrqFlags);
+        if (irq & 0x40U) { // RxDone
+            uint8_t len = LoRa_receive(&vLoRa, rx, sizeof rx);
+            if (!(irq & 0x20U) && len == 5U && rx[0] == 0xACU && rx[1] == 0xCAU &&
+                rx[4] == (uint8_t)(rx[0] + rx[1] + rx[2] + rx[3])) {
+                newIDset = ((uint16_t)rx[2] << 8) | rx[3];
+                flag_setID = 1U;
+                break;
+            }
+        }
+        HAL_Delay(2);
+    }
+    LoRa_gotoMode(&vLoRa, STNBY_MODE);
+    OFF_LED_PA(); OFF_LED_PB(); OFF_LED_PC();
+}
 
 /* USER CODE END 0 */
 
@@ -442,6 +495,7 @@ int main(void)
   MX_TIM3_Init();
   MX_TIM2_Init();
   /* USER CODE BEGIN 2 */
+  bool waitForID = Flash_Boot_Begin();
   ON_LED_DEBUG();
   ON_LED_STATUS_1();
 	
@@ -461,7 +515,7 @@ int main(void)
 		OFF_LED_DEBUG();
 		HAL_Delay(15);
 	}
-  //LoRa_startReceiving(&vLoRa);
+  if (waitForID) WaitForSetID();
   // Config Lora ok
   OFF_LED_DEBUG();
   OFF_LED_STATUS();
@@ -484,16 +538,11 @@ int main(void)
 	BUZZER_OFF(); HAL_Delay(200);
   OFF_LED_PC();
 
+  Flash_Boot_Complete();
   HAL_TIM_Base_Start_IT(&htim1);
   HAL_TIM_Base_Start_IT(&htim3);
 
-  uint16_t cnt_get_zero = 0;
-	while(HAL_GPIO_ReadPin(SET_MODE_GPIO_Port, SET_MODE_Pin) == GPIO_PIN_RESET){
-		if(++cnt_get_zero == 3000){
-			flag_get_zero = true;
-			break;
-		}
-	}
+  Check_Setup();
   HAL_GPIO_WritePin(GEN_TRIGGER_GPIO_Port, GEN_TRIGGER_Pin, GPIO_PIN_RESET);
 
   /* USER CODE END 2 */
@@ -522,9 +571,6 @@ int main(void)
 
     // Handle Buzzer
     Handle_Buzzer();
-
-    // Get offset for ADC measurement
-    Get_Offset();
 		
 		// Set ID
 		Set_ID();
@@ -954,15 +1000,19 @@ static void MX_GPIO_Init(void)
 }
 
 /* USER CODE BEGIN 4 */
-void Get_Offset(void)
+void Check_Setup(void)    // set zero ADC and set ID
 {  
-  if(flag_get_zero == 0) return;
-	flag_get_zero = 0;
-  
-  uint32_t sumA = 0;
-  uint32_t sumB = 0;
-  uint32_t sumC = 0;
+  uint16_t cnt = 0;
+	while(HAL_GPIO_ReadPin(SET_MODE_GPIO_Port, SET_MODE_Pin) == GPIO_PIN_RESET){
+		if(++cnt >= 5000){
+			break;
+		}
+	}
 
+  if(cnt < 5000) return;
+
+  // Set Zero offset ADC
+  uint32_t sumA = 0, sumB = 0, sumC = 0;
   for(int i=0; i<1000; i++)
   {
     sumA += adc_raw[0];
@@ -971,15 +1021,15 @@ void Get_Offset(void)
     HAL_Delay(1);
   }
 
-  offset_pA = sumA / 1000;
-  offset_pB = sumB / 1000;
-  offset_pC = sumC / 1000;
+  uint16_t offset_pA = sumA / 1000;
+  uint16_t offset_pB = sumB / 1000;
+  uint16_t offset_pC = sumC / 1000;
 	
   vInfor_cache.zero_pA = offset_pA;
   vInfor_cache.zero_pB = offset_pB;
   vInfor_cache.zero_pC = offset_pC;
   if(Update_NEW_Infor() == UPDATE_SUCCESS){
-    mode_buzzer = BUZZER_ON;
+    BUZZER_ON();
   }else{
     while(1){
       ON_LED_PA();ON_LED_PB();ON_LED_PC();BUZZER_ON();
@@ -988,6 +1038,10 @@ void Get_Offset(void)
       HAL_Delay(100);
     }
   }
+  HAL_Delay(100);
+  
+  // Set ID
+  WaitForSetID();
 }
 
 void Set_ID(void)
@@ -997,6 +1051,7 @@ void Set_ID(void)
   
   vInfor_cache.id = newIDset;
   if(Update_NEW_Infor() == UPDATE_SUCCESS){
+		HAL_Delay(500);
     mode_buzzer = BUZZER_ON;
   }else{
     while(1){
@@ -1109,16 +1164,13 @@ void Handle_LoRa_TX(void)
 
 	TX_Lora_buff[0] = (vInfor_cache.id >> 8) & 0xFF;
 	TX_Lora_buff[1] = (vInfor_cache.id) & 0xFF;
-	TX_Lora_buff[2] = (delta_pAB%CYCLE_GRID)/100;
-	TX_Lora_buff[3] = (delta_pAC%CYCLE_GRID)/100;
+	TX_Lora_buff[2] = offsetB_100us;
+	TX_Lora_buff[3] = offsetC_100us;
 	TX_Lora_buff[4] = TX_Lora_buff[0] + TX_Lora_buff[1] + TX_Lora_buff[2] + TX_Lora_buff[3];
 								
-  HAL_GPIO_WritePin(GEN_TRIGGER_GPIO_Port, GEN_TRIGGER_Pin, GPIO_PIN_SET);
 	send_ok = LoRa_transmit(&vLoRa, (uint8_t*)TX_Lora_buff, 5, 10000000);
   HAL_GPIO_WritePin(GEN_TRIGGER_GPIO_Port, GEN_TRIGGER_Pin, GPIO_PIN_RESET);
-
 	if(send_ok == 1){
-		//HAL_GPIO_TogglePin(LED_DEBUG_ON_BOARD_GPIO_Port, LED_DEBUG_ON_BOARD_Pin);
 		cnt_sendOK++;
 		mode_led = MODE_SET_FLASH_1;
 		//mode_buzzer = BUZZER_SET_TRIGGER_PIP;
@@ -1137,7 +1189,7 @@ void MA_Init(MA_Filter_t *f, uint16_t init_value)
     }
 }
 
-uint16_t MA_Update(MA_Filter_t *f, uint16_t sample)
+uint32_t MA_UpdateSum(MA_Filter_t *f, uint16_t sample)
 {
     f->sum -= f->buf[f->index];
     f->buf[f->index] = sample;
@@ -1145,7 +1197,7 @@ uint16_t MA_Update(MA_Filter_t *f, uint16_t sample)
     f->index++;
     if(f->index >= MA_SIZE_PHASE_ZC)
         f->index = 0;
-    return f->sum / MA_SIZE_PHASE_ZC;
+    return f->sum;
 }
 
 /* USER CODE END 4 */

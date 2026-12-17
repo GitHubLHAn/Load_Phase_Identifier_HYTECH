@@ -9,6 +9,14 @@
 
 /**********************************************************************************************************************************/
 /*******DECLARE VARIABLE********/
+#define START_TAG 0xAA55U
+#define DONE_TAG  0x55AAU
+
+
+static uint32_t nextSlot;
+static bool bootPending;
+static volatile bool bootLogFault;
+
 	info_t vInfor_default = {
         .pw = PASSWORD_UPDATE,
         .id = 0,
@@ -151,6 +159,85 @@ uint8_t Update_NEW_Infor(void)
 }
 	
 	
+
+// Boot history occupies the page immediately before the information page.
+static bool Flash_Boot_Append(uint16_t tag)
+{
+    if (nextSlot >= ADDRESS_DATA_STORAGE || *(volatile uint16_t *)nextSlot != 0xFFFFU)
+        return false;
+    if (HAL_FLASH_Unlock() != HAL_OK) return false;
+    HAL_StatusTypeDef status = HAL_FLASH_Program(FLASH_TYPEPROGRAM_HALFWORD, nextSlot, tag);
+    HAL_FLASH_Lock();
+    if (status != HAL_OK || *(volatile uint16_t *)nextSlot != tag) return false;
+    nextSlot += 2U;
+    return true;
+}
+
+static bool Flash_Boot_Erase(void)
+{
+    FLASH_EraseInitTypeDef e = {0};
+    uint32_t error;
+    e.TypeErase = FLASH_TYPEERASE_PAGES;
+    e.PageAddress = ADDRESS_BOOT_STORAGE;
+    e.NbPages = 1U;
+    e.Banks = FLASH_BANK_1;
+    if (HAL_FLASH_Unlock() != HAL_OK) return false;
+    HAL_StatusTypeDef status = HAL_FLASHEx_Erase(&e, &error);
+    HAL_FLASH_Lock();
+    if (status != HAL_OK) return false;
+    for (uint32_t a = ADDRESS_BOOT_STORAGE; a < ADDRESS_DATA_STORAGE; a += 2U)
+        if (*(volatile uint16_t *)a != 0xFFFFU) return false;
+    nextSlot = ADDRESS_BOOT_STORAGE;
+    return true;
+}
+
+//================================================================================*/
+// Record a power-on and request SET ID after ten consecutive starts.
+//================================================================================*/
+bool Flash_Boot_Begin(void)
+{
+    uint16_t count = 0;
+    bool power = __HAL_RCC_GET_FLAG(RCC_FLAG_PORRST) != RESET;
+    __HAL_RCC_CLEAR_RESET_FLAGS();
+    nextSlot = ADDRESS_BOOT_STORAGE;
+    for (uint32_t a = ADDRESS_BOOT_STORAGE; a < ADDRESS_DATA_STORAGE; a += 2U) {
+        uint16_t tag = *(volatile uint16_t *)a;
+        if (tag == 0xFFFFU) continue;
+        // A gap or a damaged record breaks the streak.
+        if (a != nextSlot || tag != START_TAG) count = 0;
+        if (tag == START_TAG) ++count;
+        nextSlot = a + 2U;
+    }
+    if (!power || count >= BOOT_COUNT_LIMIT) {
+        if (count) bootLogFault = nextSlot == ADDRESS_DATA_STORAGE ? !Flash_Boot_Erase() : !Flash_Boot_Append(DONE_TAG);
+        if (!power || bootLogFault) return false;
+        count = 0;
+    }
+    // Reserve enough space to close the streak even on the tenth boot.
+    if (ADDRESS_DATA_STORAGE - nextSlot < 2U * (BOOT_COUNT_LIMIT - count + 1U)) {
+        if (!Flash_Boot_Erase()) { bootLogFault = true; return false; }
+        count = 0;
+    }
+    if (!Flash_Boot_Append(START_TAG)) { bootLogFault = true; return false; }
+    if (++count >= BOOT_COUNT_LIMIT) {
+        // Close before waiting so a power cycle cancels configuration.
+        bootLogFault = !Flash_Boot_Append(DONE_TAG);
+        return !bootLogFault;
+    }
+    bootPending = true;
+    return false;
+}
+
+//================================================================================*/
+// Close a normal startup only if it has an outstanding START record.
+//================================================================================*/
+void Flash_Boot_Complete(void)
+{
+    if (bootPending) {
+        bootLogFault = !Flash_Boot_Append(DONE_TAG);
+        bootPending = false;
+    }
+}
 
 /**********************************************************************************************************************************/
 /*******END PAGE********/
